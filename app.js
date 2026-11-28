@@ -1,140 +1,153 @@
-#include <Wire.h>
-#include <LiquidCrystal_I2C.h>
+const SECRET_KEY = 0x5A; // Must match Arduino SECRET_KEY
+const sendBtn = document.getElementById("sendBtn");
+const messageInput = document.getElementById("messageInput");
+const modeSelect = document.getElementById("modeSelect");
+const statusText = document.getElementById("status");
+const screenStrobe = document.getElementById("screenStrobe");
 
-LiquidCrystal_I2C lcd(0x27, 16, 2);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const int ldrPin = 8;
-const int ledPin = 13;
-const byte SECRET_KEY = 0x5A; // Matches SECRET_KEY in app.js
+// Hidden video element keeps Android camera pipeline alive so torch stays on
+const hiddenVideo = document.createElement("video");
+hiddenVideo.setAttribute("playsinline", "");
+hiddenVideo.muted = true;
+hiddenVideo.style.display = "none";
+document.body.appendChild(hiddenVideo);
 
-void setup() {
-  pinMode(ldrPin, INPUT);
-  pinMode(ledPin, OUTPUT);
-  digitalWrite(ledPin, LOW);
-
-  lcd.init();
-  lcd.backlight();
-  lcd.setCursor(0, 0);
-  lcd.print("Li-Fi Ready");
-  lcd.setCursor(0, 1);
-  lcd.print("Waiting...");
-}
-
-// Measures how long (in ms) the flashlight stays ON
-unsigned long getPulseMs(unsigned long timeoutMs) {
-  unsigned long waitStart = millis();
-  while (digitalRead(ldrPin) != LOW) {
-    if (millis() - waitStart > timeoutMs) return 0;
+async function getUniversalTorchTrack() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    return null;
   }
 
-  unsigned long pulseStart = millis();
-  while (digitalRead(ldrPin) == LOW) {
-    if (millis() - pulseStart > 1500) break;
-  }
+  // Helper to test if a given media stream supports torch
+  const extractTorchTrack = async (stream) => {
+    const track = stream.getVideoTracks()[0];
+    if (!track) return null;
 
-  return millis() - pulseStart;
-}
+    hiddenVideo.srcObject = stream;
+    await hiddenVideo.play().catch(() => {});
+    await sleep(150); // Allow camera hardware capabilities to initialize
 
-void loop() {
-  unsigned long startBit = getPulseMs(2000);
-
-  // Matches 700ms Start Bit from app.js (accepts 500ms to 1100ms)
-  if (startBit >= 500 && startBit <= 1100) {
-    lcd.clear();
-    lcd.setCursor(0, 0);
-    lcd.print("Receiving...");
-
-    String message = "";
-
-    while (true) {
-      byte currentByte = 0;
-      bool done = false;
-
-      for (int bitPos = 7; bitPos >= 0; bitPos--) {
-        // 950ms timeout safely covers 220ms dark gap + ~470ms '1' pulse
-        unsigned long bitMs = getPulseMs(950);
-        if (bitMs == 0) {
-          done = true;
-          break;
-        }
-
-        // 285ms cutoff cleanly separates ~240ms ('0') from ~470ms ('1') so 'N' decodes accurately
-        if (bitMs > 285) {
-          bitSet(currentByte, bitPos);
-        }
-      }
-
-      if (done) break;
-      message += (char)(currentByte ^ SECRET_KEY);
+    const caps = track.getCapabilities ? track.getCapabilities() : {};
+    if (caps.torch) {
+      return { track, stream };
     }
 
-    displayResult(message);
-  }
+    // Some Android devices expose torch via ImageCapture even if getCapabilities lags
+    if ("ImageCapture" in window) {
+      try {
+        const ic = new ImageCapture(track);
+        const photoCaps = await ic.getPhotoCapabilities();
+        if (photoCaps && photoCaps.fillLightMode && photoCaps.fillLightMode.includes("flash")) {
+          return { track, stream };
+        }
+      } catch (_) {}
+    }
+
+    stream.getTracks().forEach((t) => t.stop());
+    return null;
+  };
+
+  try {
+    // 1. Try default rear environment camera first
+    const envStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: "environment" } }
+    });
+    const envResult = await extractTorchTrack(envStream);
+    if (envResult) return envResult;
+
+    // 2. Scan all video inputs (handles multi-lens Android phones)
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const videoDevices = devices.filter((d) => d.kind === "videoinput");
+
+    for (const dev of videoDevices) {
+      try {
+        const s = await navigator.mediaDevices.getUserMedia({
+          video: { deviceId: { exact: dev.deviceId } }
+        });
+        const res = await extractTorchTrack(s);
+        if (res) return res;
+      } catch (_) {}
+    }
+  } catch (_) {}
+
+  return null;
 }
 
-void displayResult(String msg) {
-  lcd.clear();
-  lcd.setCursor(0, 0);
-
-  if (msg.length() == 0) {
-    lcd.print("No Data");
+sendBtn.addEventListener("click", async () => {
+  const message = messageInput.value.trim();
+  if (!message) {
+    statusText.textContent = "Status: Enter a message first.";
     return;
   }
 
-  // 1. Optical Calculator Mode (e.g., "25*8=", "100/4=", "45+55=")
-  if (msg.endsWith("=")) {
-    String expr = msg.substring(0, msg.length() - 1);
-    expr.replace(" ", "");
+  sendBtn.disabled = true;
+  const mode = modeSelect.value;
+  let torchSession = null;
+  let useScreen = mode === "screen";
 
-    for (unsigned int i = 1; i < expr.length(); i++) {
-      char op = expr.charAt(i);
-      if (op == '+' || op == '-' || op == '*' || op == '/') {
-        float a = expr.substring(0, i).toFloat();
-        float b = expr.substring(i + 1).toFloat();
+  try {
+    if (!useScreen) {
+      statusText.textContent = "Status: Initializing mobile flashlight...";
+      torchSession = await getUniversalTorchTrack();
 
-        lcd.print(expr);
-        lcd.setCursor(0, 1);
-
-        if (op == '/' && b == 0) {
-          lcd.print("Err: Div by 0");
-          return;
+      if (!torchSession) {
+        if (mode === "flash") {
+          throw new Error("Hardware LED not supported in this browser (e.g. iOS Safari). Select 'Auto' or 'Screen Flash'.");
         }
-
-        float ans = (op == '+') ? a + b : (op == '-') ? a - b : (op == '*') ? a * b : a / b;
-        lcd.print("= ");
-        if (ans == (long)ans) {
-          lcd.print((long)ans);
-        } else {
-          lcd.print(ans, 2);
-        }
-        return;
+        useScreen = true;
       }
     }
-  }
 
-  // 2. Smart Lock & IoT Control Commands
-  if (msg == "OPEN") {
-    lcd.print("ACCESS GRANTED");
-    lcd.setCursor(0, 1);
-    lcd.print("DOOR UNLOCKED");
-    digitalWrite(ledPin, HIGH);
-    return;
-  }
-  if (msg == "LED ON") {
-    lcd.print("LIGHT ON");
-    digitalWrite(ledPin, HIGH);
-    return;
-  }
-  if (msg == "LED OFF") {
-    lcd.print("LIGHT OFF");
-    digitalWrite(ledPin, LOW);
-    return;
-  }
+    const setLight = async (on) => {
+      if (useScreen) {
+        screenStrobe.style.backgroundColor = on ? "#FFFFFF" : "#000000";
+        screenStrobe.style.color = on ? "#FFFFFF" : "#222222";
+      } else {
+        await torchSession.track.applyConstraints({
+          advanced: [{ torch: on }]
+        });
+      }
+    };
 
-  // 3. Normal Text & Symbols (wraps automatically to Line 2 after 16 chars)
-  lcd.print(msg.substring(0, 16));
-  if (msg.length() > 16) {
-    lcd.setCursor(0, 1);
-    lcd.print(msg.substring(16, 32));
+    if (useScreen) {
+      screenStrobe.style.display = "flex";
+      statusText.textContent = "Status: Transmitting via Screen Flash...";
+      await sleep(400);
+    } else {
+      statusText.textContent = "Status: Transmitting via Rear LED Flashlight...";
+    }
+
+    // 1. Start Bit (700ms ON, 250ms OFF)
+    await setLight(true);
+    await sleep(700);
+    await setLight(false);
+    await sleep(250);
+
+    // 2. Transmit XOR-encrypted bits
+    for (let i = 0; i < message.length; i++) {
+      const encryptedByte = message.charCodeAt(i) ^ SECRET_KEY;
+
+      for (let bitPos = 7; bitPos >= 0; bitPos--) {
+        const bit = (encryptedByte >> bitPos) & 1;
+
+        await setLight(true);
+        await sleep(bit === 1 ? 350 : 120);
+        await setLight(false);
+        await sleep(220);
+      }
+    }
+
+    statusText.textContent = `Status: Sent "${message}" via ${useScreen ? "Screen Flash" : "Rear Flashlight"}.`;
+  } catch (err) {
+    statusText.textContent = `Error: ${err.message}`;
+  } finally {
+    if (torchSession) {
+      await torchSession.track.applyConstraints({ advanced: [{ torch: false }] }).catch(() => {});
+      torchSession.stream.getTracks().forEach((t) => t.stop());
+      hiddenVideo.srcObject = null;
+    }
+    screenStrobe.style.display = "none";
+    sendBtn.disabled = false;
   }
-}
+});
