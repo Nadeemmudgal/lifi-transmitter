@@ -7,7 +7,6 @@ const screenStrobe = document.getElementById("screenStrobe");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// Hidden video element keeps Android camera pipeline alive so torch stays on
 const hiddenVideo = document.createElement("video");
 hiddenVideo.setAttribute("playsinline", "");
 hiddenVideo.muted = true;
@@ -19,21 +18,19 @@ async function getUniversalTorchTrack() {
     return null;
   }
 
-  // Helper to test if a given media stream supports torch
   const extractTorchTrack = async (stream) => {
-    const track = stream.getVideoTracks()[0];
+    const track = stream.getVideoTracks();
     if (!track) return null;
 
     hiddenVideo.srcObject = stream;
     await hiddenVideo.play().catch(() => {});
-    await sleep(150); // Allow camera hardware capabilities to initialize
+    await sleep(150);
 
     const caps = track.getCapabilities ? track.getCapabilities() : {};
     if (caps.torch) {
       return { track, stream };
     }
 
-    // Some Android devices expose torch via ImageCapture even if getCapabilities lags
     if ("ImageCapture" in window) {
       try {
         const ic = new ImageCapture(track);
@@ -49,14 +46,12 @@ async function getUniversalTorchTrack() {
   };
 
   try {
-    // 1. Try default rear environment camera first
     const envStream = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: { ideal: "environment" } }
     });
     const envResult = await extractTorchTrack(envStream);
     if (envResult) return envResult;
 
-    // 2. Scan all video inputs (handles multi-lens Android phones)
     const devices = await navigator.mediaDevices.enumerateDevices();
     const videoDevices = devices.filter((d) => d.kind === "videoinput");
 
@@ -93,7 +88,7 @@ sendBtn.addEventListener("click", async () => {
 
       if (!torchSession) {
         if (mode === "flash") {
-          throw new Error("Hardware LED not supported in this browser (e.g. iOS Safari). Select 'Auto' or 'Screen Flash'.");
+          throw new Error("Hardware LED not supported in this browser. Select 'Screen Flash'.");
         }
         useScreen = true;
       }
@@ -113,18 +108,18 @@ sendBtn.addEventListener("click", async () => {
     if (useScreen) {
       screenStrobe.style.display = "flex";
       statusText.textContent = "Status: Transmitting via Screen Flash...";
-      await sleep(400);
+      await sleep(350);
     } else {
-      statusText.textContent = "Status: Transmitting via Rear LED Flashlight...";
+      statusText.textContent = "Status: Transmitting via Fast Rear Flashlight...";
     }
 
-    // 1. Start Bit (700ms ON, 250ms OFF)
+    // 1. Fast Start Bit (400ms ON, 140ms OFF)
     await setLight(true);
-    await sleep(700);
+    await sleep(400);
     await setLight(false);
-    await sleep(250);
+    await sleep(140);
 
-    // 2. Transmit XOR-encrypted bits
+    // 2. Fast XOR-Encrypted Bits (1 = 180ms, 0 = 40ms, gap = 120ms)
     for (let i = 0; i < message.length; i++) {
       const encryptedByte = message.charCodeAt(i) ^ SECRET_KEY;
 
@@ -132,9 +127,9 @@ sendBtn.addEventListener("click", async () => {
         const bit = (encryptedByte >> bitPos) & 1;
 
         await setLight(true);
-        await sleep(bit === 1 ? 350 : 120);
+        await sleep(bit === 1 ? 180 : 40);
         await setLight(false);
-        await sleep(220);
+        await sleep(120);
       }
     }
 
